@@ -191,3 +191,58 @@ def test_write_yaml(converter, tmp_path):
     assert items[1]["inMedium"] == glass
     assert data["opticalSystem"]["inMedium"] == {"type": "ConstMedium", "n": 1.0}
     assert items[-1]["coordSys"]["y"] == pytest.approx(0.05)
+
+
+def test_wavelength_defaults_to_primary(converter):
+    assert converter.wavelength == pytest.approx(0.55)
+    assert converter.build_dict_meta()["metaData"]["referenceWavelength"] == pytest.approx(0.55)
+
+
+def test_wavelength_follows_pwav(simple_zmx):
+    conv = ZMX2YAML(zmx_file_name=simple_zmx, wanted_surf_list=[3], enpp=2)
+    conv.osys.PWAV = 2
+    assert conv.wavelength == pytest.approx(0.65)
+    conv.osys.PWAV = 9
+    with pytest.raises(ValueError, match="Primary wavelength 9"):
+        _ = conv.wavelength
+
+
+def test_wavelength_override(simple_zmx):
+    conv = ZMX2YAML(zmx_file_name=simple_zmx, wanted_surf_list=[3], enpp=2, wavelength=0.8)
+    assert conv.wavelength == pytest.approx(0.8)
+
+
+ZERNIKE_PHASE_ZMX = """UNIT MM X W X CM MR CPMM
+PWAV 2
+WAVM 1 0.5 1
+WAVM 2 0.6328 1
+SURF 0
+  DISZ INFINITY
+SURF 1
+  TYPE SZERNPHA
+  CURV 0.0 0 0 0 0 ""
+  DISZ 0
+  XDAT 1 3 0 0 0 0 0 0 0
+  XDAT 2 10 0 0 0 0 0 0 0
+  XDAT 3 0.5 0 0 0 0 0 0 0
+  XDAT 4 -0.25 0 0 0 0 0 0 0
+  XDAT 5 2 0 0 0 0 0 0 0
+SURF 2
+  TYPE STANDARD
+  DISZ 0
+"""
+
+
+@pytest.mark.parametrize("wavelength, expected_um", [(None, 0.6328), (1.0, 1.0)])
+def test_zernike_phase_uses_reference_wavelength(tmp_path, wavelength, expected_um):
+    zmx = tmp_path / "phase.zmx"
+    zmx.write_text(ZERNIKE_PHASE_ZMX, encoding="utf-8")
+    conv = ZMX2YAML(zmx_file_name=zmx, wanted_surf_list=[1], enpp=1, wavelength=wavelength)
+    d = conv.build_dict_surf(1)
+    assert d["type"] == "Sum"
+    plane, zernike = d["items"]
+    assert plane["type"] == "Plane"
+    assert zernike["R_outer"] == pytest.approx(0.01)
+    # Coefficients are in waves: multiply by the wavelength in meters (Noll index 0 padded)
+    lam = expected_um * 1e-6
+    assert zernike["coef"] == pytest.approx([0.0, 0.5 * lam, -0.25 * lam, 2 * lam])

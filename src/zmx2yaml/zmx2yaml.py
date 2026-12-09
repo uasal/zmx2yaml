@@ -97,12 +97,15 @@ class ZMX2YAML:
         List of surface names or indices to extract from the prescription.
     enpp : list of str or int, optional
         Surface(s) used to define the entrance pupil. Defaults to the first in wanted_surf_list.
+    wavelength : float, optional
+        Reference wavelength in micrometers, used to convert Zernike phase coefficients
+        (given in waves) into lengths. Defaults to the system's primary wavelength.
     """
 
     _sellmeier_cache = {}
     _metadata_cache = {}
 
-    def __init__(self, zmx_file_name=None, wanted_surf_list=None, enpp=None):
+    def __init__(self, zmx_file_name=None, wanted_surf_list=None, enpp=None, wavelength=None):
         """
         Initialize the converter with a Zemax file and conversion settings.
 
@@ -114,6 +117,10 @@ class ZMX2YAML:
             Surface names or indices to include in the output.
         enpp : list of str or int, optional
             Surfaces representing the entrance pupil.
+        wavelength : float, optional
+            Reference wavelength in micrometers for Zernike phase surfaces (SZERNPHA).
+            Defaults to the primary wavelength of the file (PWAV entry of WAVM).
+
         Raises
         ------
         Exception
@@ -137,8 +144,32 @@ class ZMX2YAML:
 
         self.conv_coef = 1000 if self.osys.UNIT[0] == "MM" else (1)  # Conversion to meters if not
 
+        # Reference wavelength in micrometers (None -> primary wavelength of the file, looked up on use)
+        self._wavelength_um = None if wavelength is None else float(wavelength)
+
         # Medium cache: {(medium_tuple, anchor_name): AnchoredValue}
         self._medium_cache = {}
+
+    @property
+    def wavelength(self) -> float:
+        """
+        Reference wavelength in micrometers.
+
+        This is the value passed to the constructor, or else the system's primary
+        wavelength: the WAVM entry whose index matches PWAV (wavelength 1 if PWAV is absent).
+
+        Raises
+        ------
+        ValueError
+            If the file defines no wavelength matching the primary wavelength index.
+        """
+        if self._wavelength_um is not None:
+            return self._wavelength_um
+        pwav = int(getattr(self.osys, "PWAV", 1))
+        for row in _as_rows(getattr(self.osys, "WAVM", None)):
+            if len(row) > 1 and int(row[0]) == pwav:
+                return float(row[1])
+        raise ValueError(f"Primary wavelength {pwav} not found in WAVM; pass wavelength= explicitly.")
 
     def _fmiu(self, key: str) -> list[str]:
         """Return the last field of every FMIU row whose second column is `key`."""
@@ -309,7 +340,8 @@ class ZMX2YAML:
             return {"type": "Sum", "items": surfaces}
         elif surface.TYPE == "SZERNPHA":
             norm_rad = surface.XDAT[1][1] / self.conv_coef
-            znk_coefs = [c * (600e-9) for c in self.extract_zernike_coefs(surface)]
+            wavelength_m = self.wavelength * 1e-6  # micrometers -> meters
+            znk_coefs = [c * wavelength_m for c in self.extract_zernike_coefs(surface)]  # waves -> meters
             znk_coefs.insert(0, 0.0)
 
             shape_type = (
@@ -638,6 +670,7 @@ class ZMX2YAML:
                 **({"glassCatalogs": [c.lower() for c in self._fmiu("GLASSCA")]}),
                 "wavelengths": wavelengths,
                 "wavelengthWeights": wavelengths_w,
+                "referenceWavelength": self.wavelength,
                 "fields": fields,
                 "fieldWeights": fields_w,
                 "isAfocal": bool(
