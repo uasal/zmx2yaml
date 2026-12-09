@@ -203,6 +203,33 @@ class ZMX2YAML:
             )  # r^2, r^4, r^6, r^8, r^10, r^12, r^14, r^16
         return converted_params_corrected
 
+    def extract_diffraction_coefs(self, surface: Surface) -> list:
+        """
+        Extract Binary 2 phase coefficients from a prescription surface and convert them.
+
+        Parameters
+        ----------
+        surface : Surface
+            Surface whose PARM 0 holds the diffraction order, XDAT 1 the number of terms,
+            XDAT 2 the normalization radius and XDAT 3... the phase coefficients.
+
+        Returns
+        -------
+        list
+            Coefficients multiplied by the diffraction order and divided by the normalization
+            radius (in meters) to the power 2i, for i = 1..n_terms.
+        """
+        parm = {int(row[0]): row[1] for row in _as_rows(getattr(surface, "PARM", None)) if len(row) > 1}
+        diff_order = int(parm.get(0, 1))
+        xdat = {int(row[0]): row[1] for row in _as_rows(getattr(surface, "XDAT", None)) if len(row) > 1}
+        n_terms = int(xdat.get(1, 1))
+        norm_rad = float(xdat.get(2, 1.0)) / self.conv_coef
+        diff_coefs = [0.0] * n_terms
+        for i in range(1, n_terms + 1):
+            value = float(xdat.get(i + 2, 0.0))  # XDAT 3 -> term 1, XDAT 4 -> term 2, ...
+            diff_coefs[i - 1] = value * diff_order / (norm_rad ** (2 * i))
+        return diff_coefs
+
     def extract_zernike_coefs(self, surface: Surface) -> list:
         """
         Extract Zernike polynomial coefficients from a prescription surface.
@@ -320,7 +347,7 @@ class ZMX2YAML:
                 return {"type": shape_type, "R": r}
             else:
                 return {"type": shape_type, "R": r, "conic": conic}
-        elif surface.TYPE == "EVENASPH":
+        elif surface.TYPE in ("EVENASPH", "BINARY_2"):
             coefs = self.extract_asphere_coefs(surface)
             return {"type": "Asphere", "imin": 1, "R": r, "conic": conic, "coefs": coefs}
         elif surface.TYPE == "BICONICX":
@@ -605,6 +632,18 @@ class ZMX2YAML:
             "obscuration": self.build_dict_obsc(surf_idx),
             "coordSys": self.build_dict_crds(surf_idx),
         }
+
+        if surface.TYPE == "BINARY_2":
+            bin_coefs = self.extract_diffraction_coefs(surface)
+            sag_screen = {"type": "Asphere", "imin": 1, "R": np.inf, "conic": 0, "coefs": bin_coefs}
+            yield {
+                "type": "OPDScreen",
+                "name": "diffraction_" + name,
+                "surface": self.build_dict_surf(surf_idx),
+                "screen": sag_screen,
+                "obscuration": self.build_dict_obsc(surf_idx),
+                "coordSys": self.build_dict_crds(surf_idx),
+            }
 
     def build_dict_stop(self) -> dict:
         """

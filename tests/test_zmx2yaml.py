@@ -246,3 +246,47 @@ def test_zernike_phase_uses_reference_wavelength(tmp_path, wavelength, expected_
     # Coefficients are in waves: multiply by the wavelength in meters (Noll index 0 padded)
     lam = expected_um * 1e-6
     assert zernike["coef"] == pytest.approx([0.0, 0.5 * lam, -0.25 * lam, 2 * lam])
+
+
+BINARY2_ZMX = """UNIT MM X W X CM MR CPMM
+PWAV 1
+WAVM 1 0.55 1
+SURF 0
+  DISZ INFINITY
+SURF 1
+  COMM Grating
+  TYPE BINARY_2
+  CURV 0.01 0 0 0 0 ""
+  PARM 0 2
+  PARM 1 0
+  PARM 2 1.0E-6
+  DISZ 0
+  DIAM 10 1 0 0 1 ""
+  XDAT 1 2 0 0 0 0 0 0 0
+  XDAT 2 10 0 0 0 0 0 0 0
+  XDAT 3 100 0 0 0 0 0 0 0
+  XDAT 4 -5 0 0 0 0 0 0 0
+SURF 2
+  TYPE STANDARD
+  DISZ 0
+"""
+
+
+def test_binary2_surface(tmp_path):
+    zmx = tmp_path / "binary2.zmx"
+    zmx.write_text(BINARY2_ZMX, encoding="utf-8")
+    conv = ZMX2YAML(zmx_file_name=zmx, wanted_surf_list=[1], enpp=1)
+
+    surf = conv.build_dict_surf(1)
+    assert surf["type"] == "Asphere"
+    assert surf["R"] == pytest.approx(0.1)
+    assert surf["coefs"] == pytest.approx([0.0, 1.0e-6 * 1e9])
+
+    # order 2, normalization radius 10 mm = 0.01 m
+    assert conv.extract_diffraction_coefs(conv.osys.get_surface(1)) == pytest.approx(
+        [100 * 2 / 0.01**2, -5 * 2 / 0.01**4]
+    )
+
+    items = list(conv.build_dict_optc(1))
+    assert [i["type"] for i in items] == ["RefractiveInterface", "OPDScreen"]
+    assert items[1]["name"] == "diffraction_Grating"
