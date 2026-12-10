@@ -110,3 +110,50 @@ def test_metadata_has_entrance_pupil_in_meters(simple_zmx):
     assert meta["entrancePupilPosition"] == pytest.approx(0.1)
     assert meta["entrancePupilDiameter"] == pytest.approx(0.05)
     assert meta["apertureType"] == "EPD"
+
+
+def _penp(z, radius):
+    return {
+        "type": "RefractiveInterface",
+        "name": "PENP",
+        "surface": {"type": "Plane"},
+        "obscuration": {"type": "ClearCircle", "x": 0.0, "y": 0.0, "radius": pytest.approx(radius)},
+        "coordSys": {"x": 0.0, "y": 0.0, "z": pytest.approx(z), "rotX": 0.0, "rotY": 0.0, "rotZ": 0.0},
+    }
+
+
+def _without_media(d):
+    return {k: v for k, v in d.items() if k not in ("inMedium", "outMedium")}
+
+
+def test_penp_is_plane_at_entrance_pupil(simple_zmx):
+    opsy = _converter(simple_zmx).build_dict_opsy()["opticalSystem"]
+    penp = opsy["stopSurface"]
+    assert _without_media(penp) == _penp(z=0.1, radius=0.025)
+    assert penp["inMedium"].anchor_name == penp["outMedium"].anchor_name == "AIR"
+    assert opsy["pupilSize"] == pytest.approx(0.05)
+    assert opsy["items"][0] == penp
+
+
+def test_penp_float_by_stop(tmp_path):
+    conv = _converter(_write(tmp_path, "FLOA", SINGLET), stop=3)
+    assert _without_media(conv.build_dict_stop()) == _penp(z=23.0 / 0.785 / 1000, radius=10 / 0.785 / 1000)
+    assert conv.pupil_size() == pytest.approx(2 * 10 / 0.785 / 1000)
+
+
+def test_penp_falls_back_to_enpp_surface(tmp_path, caplog):
+    path = _write(tmp_path, "OBNA 0.1 0", SINGLET)
+    conv = ZMX2YAML(zmx_file_name=path, wanted_surf_list=[3], enpp=3)
+    with caplog.at_level(logging.WARNING):
+        penp = conv.build_dict_stop()
+    assert penp["name"] == "PENP"
+    stop = next(conv.build_dict_optc(3))
+    assert penp["obscuration"] == stop["obscuration"]
+    assert penp["coordSys"] == stop["coordSys"]
+    assert "Using surface 3 as the entrance pupil" in caplog.text
+
+
+def test_penp_without_entrance_pupil_or_enpp(tmp_path):
+    conv = ZMX2YAML(zmx_file_name=_write(tmp_path, "OBNA 0.1 0", SINGLET), wanted_surf_list=[3])
+    with pytest.raises(ValueError, match="pass enpp="):
+        conv.build_dict_stop()

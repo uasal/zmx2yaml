@@ -24,14 +24,20 @@ objects; otherwise lightweight local stand-ins with the same YAML output are use
 ```python
 from zmx2yaml import ZMX2YAML
 
-# Model surfaces 7, 8, 9 and 11, using surface 3 as the paraxial entrance pupil.
-ZMX2YAML("design.zmx", wanted_surf_list=[7, 8, 9, 11], enpp=3).write_yaml("design.yaml")
+# Model surfaces 7, 8, 9 and 11.
+ZMX2YAML("design.zmx", wanted_surf_list=[7, 8, 9, 11]).write_yaml("design.yaml")
 ```
+
+The entrance pupil is computed paraxially (as Zemax does, ignoring coordinate breaks) and written as a
+plane named `PENP`, in air, with a clear circular aperture of the entrance pupil diameter, at the entrance
+pupil position measured from surface 1. It is both the `stopSurface` and the first of the `items`, and
+`pupilSize` is its diameter. When it cannot be computed (object-space NA or cone angle aperture types,
+telecentric object space), pass `enpp=<surface>` to use that surface, renamed `PENP`, instead.
 
 The same conversion is available from the command line:
 
 ```bash
-python scripts/YAML_from_ZMX.py design.zmx 7 8 9 11 design.yaml --enpp 3
+python scripts/YAML_from_ZMX.py design.zmx 7 8 9 11 design.yaml
 ```
 
 The parser can also be used on its own:

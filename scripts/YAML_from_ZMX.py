@@ -25,7 +25,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     Examples
     --------
-    python scripts/YAML_from_ZMX.py design.zmx 7 8 9 11 design.yaml --enpp 3
+    python scripts/YAML_from_ZMX.py design.zmx 7 8 9 11 design.yaml
     """
     parser = argparse.ArgumentParser(
         description=description, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -40,8 +40,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--enpp",
         type=int,
-        required=True,
-        help="Surface number used as the paraxial entrance pupil.",
+        default=None,
+        help="Fallback surface used as the entrance pupil when the paraxial one cannot be computed.",
     )
     return parser
 

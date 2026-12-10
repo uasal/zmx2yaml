@@ -96,8 +96,9 @@ class ZMX2YAML:
         Path to the Zemax prescription (.ZMX) file.
     wanted_surf_list : list of str or int
         List of surface names or indices to extract from the prescription.
-    enpp : list of str or int, optional
-        Surface(s) used to define the entrance pupil. Defaults to the first in wanted_surf_list.
+    enpp : str or int, optional
+        Fallback surface for the entrance pupil, only used when the paraxial entrance pupil
+        cannot be computed (see `build_dict_penp`).
     wavelength : float, optional
         Reference wavelength in micrometers, used to convert Zernike phase coefficients
         (given in waves) into lengths. Defaults to the system's primary wavelength.
@@ -116,8 +117,10 @@ class ZMX2YAML:
             Path to the Zemax ZMX prescription file.
         wanted_surf_list : list of str or int
             Surface names or indices to include in the output.
-        enpp : list of str or int, optional
-            Surfaces representing the entrance pupil.
+        enpp : str or int, optional
+            Fallback surface for the entrance pupil, only used when the paraxial entrance
+            pupil cannot be computed. The PENP surface is otherwise built from the paraxial
+            entrance pupil of the system.
         wavelength : float, optional
             Reference wavelength in micrometers for Zernike phase surfaces (SZERNPHA).
             Defaults to the primary wavelength of the file (PWAV entry of WAVM).
@@ -138,10 +141,7 @@ class ZMX2YAML:
         else:
             self.wanted_surf_list = [str(x) if isinstance(x, int) else x for x in wanted_surf_list]
 
-        if enpp is None:
-            raise Exception("No paraxial entrance pupil surface given.")
-        else:
-            self.enpp = int(enpp)
+        self.enpp = None if enpp is None else int(enpp)
 
         self.conv_coef = 1000 if self.osys.UNIT[0] == "MM" else (1)  # Conversion to meters if not
 
@@ -705,18 +705,88 @@ class ZMX2YAML:
                 "coordSys": self.build_dict_crds(surf_idx),
             }
 
+    def _paraxial_penp(self) -> EntrancePupil | None:
+        """Paraxial entrance pupil if both its position and diameter are known, else None."""
+        try:
+            enp = self.entrance_pupil
+        except ValueError as err:
+            logger.warning(f"Entrance pupil not computed: {err}")
+            return None
+        if enp.diameter is None:
+            return None
+        return enp
+
+    def build_dict_penp(self) -> dict:
+        """
+        Build the PENP surface: a plane in air at the paraxial entrance pupil.
+
+        The plane is centered on the object-space axis, at the entrance pupil position
+        measured from the vertex of surface 1 (the origin of every ``coordSys``), with a
+        clear circular aperture of the entrance pupil diameter.
+
+        If the entrance pupil cannot be computed (unsupported aperture type, telecentric
+        object space...), falls back to the ``enpp`` surface renamed "PENP".
+
+        Returns
+        -------
+        dict
+            Dictionary of the PENP surface, always named "PENP".
+
+        Raises
+        ------
+        ValueError
+            If the entrance pupil cannot be computed and no ``enpp`` surface was given.
+        """
+        enp = self._paraxial_penp()
+        if enp is None:
+            if self.enpp is None:
+                raise ValueError(
+                    "The paraxial entrance pupil cannot be computed for this system: "
+                    "pass enpp= to use a surface of the file as the entrance pupil."
+                )
+            logger.warning(f"Using surface {self.enpp} as the entrance pupil (PENP).")
+            d = next(self.build_dict_optc(self.enpp))
+            d["name"] = "PENP"
+            return d
+        return {
+            "type": "RefractiveInterface",
+            "name": "PENP",
+            "inMedium": AIR,
+            "outMedium": AIR,
+            "surface": {"type": "Plane"},
+            "obscuration": {
+                "type": "ClearCircle",
+                "x": 0.0,
+                "y": 0.0,
+                "radius": enp.diameter / 2 / self.conv_coef,
+            },
+            "coordSys": {
+                "x": 0.0,
+                "y": 0.0,
+                "z": enp.position / self.conv_coef,
+                "rotX": 0.0,
+                "rotY": 0.0,
+                "rotZ": 0.0,
+            },
+        }
+
     def build_dict_stop(self) -> dict:
         """
-        Build the dictionary representation of the system STOP surface.
+        Build the dictionary representation of the system STOP surface (the PENP surface).
 
         Returns
         -------
         dict
             Dictionary of STOP surface parameters.
         """
-        d = next(self.build_dict_optc(self.enpp))
-        d["name"] = "PENP"
-        return d
+        return self.build_dict_penp()
+
+    def pupil_size(self) -> float:
+        """Entrance pupil diameter in meters (the file's ENPD if it cannot be computed)."""
+        enp = self._paraxial_penp()
+        if enp is None:
+            return float(getattr(self.osys, "ENPD", 0.0)) / self.conv_coef
+        return enp.diameter / self.conv_coef
 
     def build_dict_dctr(self) -> dict:
         """
@@ -830,6 +900,7 @@ class ZMX2YAML:
                 if are_refract[i] and not are_refract[i + 1]:
                     b["obscuration"] = a["obscuration"]
                     items[i + 1] = self.insert_swapped_mediums(a, b)  # Reassign updated b
+        items.insert(0, self.build_dict_penp())
         items.append(self.build_dict_dctr())
 
         return {
@@ -839,7 +910,7 @@ class ZMX2YAML:
                 "outMedium": AIR,
                 "medium": AIR,
                 "backDist": -float(self.osys.get_surface(1).DISZ) / conv_coef,
-                "pupilSize": getattr(self.osys, "ENPD", 0.0) / conv_coef,
+                "pupilSize": self.pupil_size(),
                 "stopSurface": self.build_dict_stop(),
                 "items": items,
             }

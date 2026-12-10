@@ -38,7 +38,6 @@ def test_surface_name(simple_zmx, converter):
     [
         ({"wanted_surf_list": [3], "enpp": 2}, "No Prescription data file"),
         ({"zmx_file_name": "SIMPLE", "enpp": 2}, "No surface given"),
-        ({"zmx_file_name": "SIMPLE", "wanted_surf_list": [3]}, "No paraxial entrance pupil"),
     ],
 )
 def test_missing_arguments(simple_zmx, kwargs, message):
@@ -150,8 +149,9 @@ def test_build_dict_opsy(converter):
     assert opsy["pupilSize"] == pytest.approx(0.05)
     assert opsy["stopSurface"]["name"] == "PENP"
     names = [item["name"] for item in opsy["items"]]
-    assert names == ["Lens front", "Lens back", "Fold mirror", "420 x 180mm Detector"]
-    front, back = opsy["items"][0], opsy["items"][1]
+    assert names == ["PENP", "Lens front", "Lens back", "Fold mirror", "420 x 180mm Detector"]
+    assert opsy["items"][0] == opsy["stopSurface"]
+    front, back = opsy["items"][1], opsy["items"][2]
     # The exit face of a lens swaps media and reuses the entrance face's aperture
     assert back["inMedium"] is front["outMedium"]
     assert back["outMedium"] is front["inMedium"]
@@ -184,11 +184,12 @@ def test_write_yaml(converter, tmp_path):
     data = yaml.safe_load(text)
     assert set(data) == {"opticalSystem", "metaData"}
     items = data["opticalSystem"]["items"]
-    assert len(items) == 4
-    glass = items[0]["outMedium"]
+    assert len(items) == 5
+    assert items[0]["name"] == "PENP"
+    glass = items[1]["outMedium"]
     assert glass["type"] == "SellmeierMedium"
     assert [glass[k] for k in ("B1", "B2", "B3", "C1", "C2", "C3")] == pytest.approx(N_BK7)
-    assert items[1]["inMedium"] == glass
+    assert items[2]["inMedium"] == glass
     assert data["opticalSystem"]["inMedium"] == {"type": "ConstMedium", "n": 1.0}
     assert items[-1]["coordSys"]["y"] == pytest.approx(0.05)
 
