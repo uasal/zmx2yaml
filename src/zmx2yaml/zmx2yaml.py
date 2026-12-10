@@ -25,6 +25,7 @@ logger.setLevel("INFO")
 import numpy as np
 import yaml
 
+from .paraxial import EntrancePupil, entrance_pupil
 from .zmx_parser import parse_zmx, Surface
 
 from .anchored_yaml import _ID_AND_NODE, _MEDIA, _NAME_AND_NODE, AnchorDumper, AnchoredValue
@@ -181,6 +182,54 @@ class ZMX2YAML:
             if len(row) > 1 and int(row[0]) == pwav:
                 return float(row[1])
         raise ValueError(f"Primary wavelength {pwav} not found in WAVM; pass wavelength= explicitly.")
+
+    def refractive_index(self, surface: Surface, n_before: float = 1.0) -> float:
+        """
+        Refractive index after `surface` at the reference wavelength.
+
+        No GLAS keeps air (1.0); MIRROR flips the sign of the incoming index (Zemax
+        convention); ___BLANK uses its model index; a catalog glass uses its Sellmeier
+        coefficients, falling back to the nd value stored in GLAS if the glass is not found.
+
+        Parameters
+        ----------
+        surface : Surface
+            Surface whose following medium is wanted.
+        n_before : float
+            Index before the surface, only used for mirrors.
+        """
+        glas = getattr(surface, "GLAS", None)
+        if glas is None:
+            return 1.0 if n_before > 0 else -1.0
+        glas = glas if isinstance(glas, list) else [glas]
+        sign = 1.0 if n_before > 0 else -1.0
+        name = str(glas[0])
+        if name == "MIRROR":
+            return -n_before
+        if name == "___BLANK":
+            return sign * float(glas[3])
+        try:
+            b1, b2, b3, c1, c2, c3 = self.find_sellmeier_coefs(
+                name, [c.lower() for c in self._fmiu("GLASSCA")]
+            )
+        except ValueError:
+            if len(glas) > 3 and isinstance(glas[3], (int, float)) and glas[3] > 0:
+                logger.warning(f"Glass {name} not found, using its nd = {glas[3]} for paraxial values")
+                return sign * float(glas[3])
+            raise
+        l2 = self.wavelength**2
+        n2 = 1 + b1 * l2 / (l2 - c1) + b2 * l2 / (l2 - c2) + b3 * l2 / (l2 - c3)
+        return sign * float(np.sqrt(n2))
+
+    @property
+    def entrance_pupil(self) -> EntrancePupil:
+        """
+        Paraxial entrance pupil at the reference wavelength, in lens units.
+
+        ``position`` is measured from the vertex of surface 1 (as Zemax ENPP does) and
+        ``diameter`` follows the aperture type of the file (see `paraxial.entrance_pupil`).
+        """
+        return entrance_pupil(self.osys, self.refractive_index)
 
     def _fmiu(self, key: str) -> list[str]:
         """Return the last field of every FMIU row whose second column is `key`."""
@@ -691,6 +740,19 @@ class ZMX2YAML:
             "coordSys": self.build_dict_crds(surf_idx),
         }
 
+    def _entrance_pupil_meta(self) -> dict:
+        """Entrance pupil position and diameter for the metadata, in meters (empty if unavailable)."""
+        try:
+            enp = self.entrance_pupil
+        except ValueError as err:
+            logger.warning(f"Entrance pupil not computed: {err}")
+            return {}
+        return {
+            "entrancePupilPosition": enp.position / self.conv_coef,
+            **({"entrancePupilDiameter": enp.diameter / self.conv_coef} if enp.diameter is not None else {}),
+            "apertureType": enp.aperture_type,
+        }
+
     def build_dict_meta(self) -> dict:
         """
         Generate metadata for the entire optical system.
@@ -741,6 +803,7 @@ class ZMX2YAML:
                     if ZMX2YAML._metadata_cache
                     else {}
                 ),
+                **self._entrance_pupil_meta(),
                 "stopSurface": next(self.build_dict_optc(self.osys.stop_surface.index)),
             }
         }
