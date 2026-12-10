@@ -151,6 +151,17 @@ class ZMX2YAML:
         self._medium_cache = {}
 
     @property
+    def wavelength_number(self) -> int | None:
+        """
+        Number of the reference wavelength in the file (the PWAV entry, 1 if absent).
+
+        None when the reference wavelength was given explicitly to the constructor.
+        """
+        if self._wavelength_um is not None:
+            return None
+        return int(getattr(self.osys, "PWAV", 1))
+
+    @property
     def wavelength(self) -> float:
         """
         Reference wavelength in micrometers.
@@ -165,7 +176,7 @@ class ZMX2YAML:
         """
         if self._wavelength_um is not None:
             return self._wavelength_um
-        pwav = int(getattr(self.osys, "PWAV", 1))
+        pwav = self.wavelength_number
         for row in _as_rows(getattr(self.osys, "WAVM", None)):
             if len(row) > 1 and int(row[0]) == pwav:
                 return float(row[1])
@@ -710,6 +721,11 @@ class ZMX2YAML:
                 "wavelengths": wavelengths,
                 "wavelengthWeights": wavelengths_w,
                 "referenceWavelength": self.wavelength,
+                **(
+                    {"referenceWavelengthNumber": self.wavelength_number}
+                    if self.wavelength_number is not None
+                    else {}
+                ),
                 "fields": fields,
                 "fieldWeights": fields_w,
                 "isAfocal": bool(

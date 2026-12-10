@@ -195,13 +195,16 @@ def test_write_yaml(converter, tmp_path):
 
 def test_wavelength_defaults_to_primary(converter):
     assert converter.wavelength == pytest.approx(0.55)
-    assert converter.build_dict_meta()["metaData"]["referenceWavelength"] == pytest.approx(0.55)
+    meta = converter.build_dict_meta()["metaData"]
+    assert meta["referenceWavelength"] == pytest.approx(0.55)
+    assert meta["referenceWavelengthNumber"] == 1
 
 
 def test_wavelength_follows_pwav(simple_zmx):
     conv = ZMX2YAML(zmx_file_name=simple_zmx, wanted_surf_list=[3], enpp=2)
     conv.osys.PWAV = 2
     assert conv.wavelength == pytest.approx(0.65)
+    assert conv.wavelength_number == 2
     conv.osys.PWAV = 9
     with pytest.raises(ValueError, match="Primary wavelength 9"):
         _ = conv.wavelength
@@ -210,6 +213,9 @@ def test_wavelength_follows_pwav(simple_zmx):
 def test_wavelength_override(simple_zmx):
     conv = ZMX2YAML(zmx_file_name=simple_zmx, wanted_surf_list=[3], enpp=2, wavelength=0.8)
     assert conv.wavelength == pytest.approx(0.8)
+    # An explicit wavelength has no number in the file, so it is left out of the metadata
+    assert conv.wavelength_number is None
+    assert "referenceWavelengthNumber" not in conv.build_dict_meta()["metaData"]
 
 
 ZERNIKE_PHASE_ZMX = """UNIT MM X W X CM MR CPMM
