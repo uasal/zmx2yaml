@@ -13,16 +13,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
-from typing import TextIO
-
-import numpy as np
-import yaml
-
-from zmx2yaml.zmx_parsers import PrescriptionDataParser, SurfacePRD
-
-from .anchored_yaml import _ID_AND_NODE, _MEDIA, _NAME_AND_NODE, AnchorDumper, AnchoredValue
-from .glass_database import *
-from .local_types import _BATOID_AVAILABLE, ConstMedium, SellmeierMedium
+from typing import TextIO, Generator
 
 logger = logging.getLogger(__name__)
 formatter = logging.Formatter("%(asctime)s - %(name)s - L%(lineno)s - %(levelname)s - %(message)s")
@@ -31,14 +22,62 @@ console_handler.setFormatter(formatter)
 logger.addHandler(console_handler)
 logger.setLevel("INFO")
 
+import numpy as np
+import yaml
+
+from .zmx_parser import parse_zmx, Surface
+
+from .anchored_yaml import _ID_AND_NODE, _MEDIA, _NAME_AND_NODE, AnchorDumper, AnchoredValue
+from .glass_database import *
+from .local_types import _BATOID_AVAILABLE, ConstMedium, SellmeierMedium
 
 # Global medium for air
 if _BATOID_AVAILABLE:
     import batoid
 
-    AIR = AnchoredValue(batoid.Air(pressure=101.325, temperature=293.15, h2o_pressure=2.33), "AIR")
+    # AIR = AnchoredValue(batoid.Air(pressure=101.325, temperature=293.15, h2o_pressure=2.33), "AIR")
+    AIR = AnchoredValue(batoid.vacuum, "AIR")  # Use batoid's vacuum medium
 else:
-    AIR = AnchoredValue(ConstMedium(1.000272), "AIR")
+    AIR = AnchoredValue(ConstMedium(1.0), "AIR")
+
+
+def _as_list(v):
+    if v is None:
+        return []
+    if isinstance(v, np.ndarray):
+        return v.ravel().tolist()
+    if isinstance(v, (list, tuple)):
+        return list(v)
+    return [v]  # scalar
+
+
+def _as_rows(v):
+    if v is None:
+        return []
+    if isinstance(v, np.ndarray):
+        v = v.tolist()
+    if isinstance(v, (int, float, str)):
+        return [[v]]
+    v = list(v)
+    if len(v) == 0:
+        return []
+    if not isinstance(v[0], (list, tuple, np.ndarray)):
+        return [v]  # single flat row -> one row
+    return [list(r) for r in v]
+
+
+def _surface_name(surface) -> str:
+    """Return a surface's comment (COMM) as a string, or its index when it has none.
+
+    The ZMX tokenizer types every token, so a comment such as ``420 x 180mm Detector``
+    comes back as ``[420, "x", "180mm", "Detector"]``; join it back with ``str``.
+    """
+    comm = getattr(surface, "COMM", None)
+    if comm is None:
+        return str(surface.index)
+    if isinstance(comm, list):
+        return " ".join(str(c) for c in comm)
+    return str(comm)
 
 
 class ZMX2YAML:
@@ -52,42 +91,46 @@ class ZMX2YAML:
 
     Parameters
     ----------
-    prd_file_name : str
+    zmx_file_name : str
         Path to the Zemax prescription (.ZMX) file.
     wanted_surf_list : list of str or int
         List of surface names or indices to extract from the prescription.
     enpp : list of str or int, optional
         Surface(s) used to define the entrance pupil. Defaults to the first in wanted_surf_list.
-    field_bias : list of float, optional
-        Field bias to apply when generating the optical system.
+    wavelength : float, optional
+        Reference wavelength in micrometers, used to convert Zernike phase coefficients
+        (given in waves) into lengths. Defaults to the system's primary wavelength.
     """
 
     _sellmeier_cache = {}
+    _metadata_cache = {}
 
-    def __init__(self, prd_file_name=None, wanted_surf_list=None, enpp=None, field_bias=None):
+    def __init__(self, zmx_file_name=None, wanted_surf_list=None, enpp=None, wavelength=None):
         """
         Initialize the converter with a Zemax file and conversion settings.
 
         Parameters
         ----------
-        prd_file_name : str, optional
+        zmx_file_name : str, optional
             Path to the Zemax ZMX prescription file.
         wanted_surf_list : list of str or int
             Surface names or indices to include in the output.
         enpp : list of str or int, optional
             Surfaces representing the entrance pupil.
-        field_bias : list of float, optional
-            Field bias values to apply to the parsed prescription.
+        wavelength : float, optional
+            Reference wavelength in micrometers for Zernike phase surfaces (SZERNPHA).
+            Defaults to the primary wavelength of the file (PWAV entry of WAVM).
+
         Raises
         ------
         Exception
-            If prd_file_name or wanted_surf_list is missing.
+            If zmx_file_name or wanted_surf_list is missing.
         """
-        if prd_file_name is None:
+        if zmx_file_name is None:
             raise Exception("No Prescription data file given.")
         else:
-            self.prd_file_name = prd_file_name
-            self.prd_file = PrescriptionDataParser(prd_file_name)
+            self.zmx_file_name = zmx_file_name
+            self.osys = parse_zmx(self.zmx_file_name)
 
         if wanted_surf_list is None:
             raise Exception("No surface given.")
@@ -95,22 +138,62 @@ class ZMX2YAML:
             self.wanted_surf_list = [str(x) if isinstance(x, int) else x for x in wanted_surf_list]
 
         if enpp is None:
-            self.enpp = self.wanted_surf_list[0]
+            raise Exception("No paraxial entrance pupil surface given.")
         else:
-            self.enpp = [str(x) if isinstance(x, int) else x for x in enpp]
+            self.enpp = int(enpp)
 
-        if field_bias is not None:
-            self.field_bias = [str(x) if isinstance(x, int) else x for x in field_bias]
+        self.conv_coef = 1000 if self.osys.UNIT[0] == "MM" else (1)  # Conversion to meters if not
 
-        self.conv_coef = 1000 if "Millimeters" in self.prd_file.unit else (1)  # Conversion to meters if not
+        # Reference wavelength in micrometers (None -> primary wavelength of the file, looked up on use)
+        self._wavelength_um = None if wavelength is None else float(wavelength)
 
-    def extract_asphere_coefs(self, surface: SurfacePRD) -> list:
+        # Medium cache: {(medium_tuple, anchor_name): AnchoredValue}
+        self._medium_cache = {}
+
+    @property
+    def wavelength_number(self) -> int | None:
+        """
+        Number of the reference wavelength in the file (the PWAV entry, 1 if absent).
+
+        None when the reference wavelength was given explicitly to the constructor.
+        """
+        if self._wavelength_um is not None:
+            return None
+        return int(getattr(self.osys, "PWAV", 1))
+
+    @property
+    def wavelength(self) -> float:
+        """
+        Reference wavelength in micrometers.
+
+        This is the value passed to the constructor, or else the system's primary
+        wavelength: the WAVM entry whose index matches PWAV (wavelength 1 if PWAV is absent).
+
+        Raises
+        ------
+        ValueError
+            If the file defines no wavelength matching the primary wavelength index.
+        """
+        if self._wavelength_um is not None:
+            return self._wavelength_um
+        pwav = self.wavelength_number
+        for row in _as_rows(getattr(self.osys, "WAVM", None)):
+            if len(row) > 1 and int(row[0]) == pwav:
+                return float(row[1])
+        raise ValueError(f"Primary wavelength {pwav} not found in WAVM; pass wavelength= explicitly.")
+
+    def _fmiu(self, key: str) -> list[str]:
+        """Return the last field of every FMIU row whose second column is `key`."""
+        rows = _as_rows(getattr(self.osys, "FMIU", None))
+        return [str(r[-1]) for r in rows if len(r) > 1 and r[1] == key]
+
+    def extract_asphere_coefs(self, surface: Surface) -> list:
         """
         Extract aspheric surface coefficients from a prescription surface and convert them.
 
         Parameters
         ----------
-        surface : SurfacePRD
+        surface : Surface
             The surface object containing asphere parameters.
 
         Returns
@@ -118,18 +201,47 @@ class ZMX2YAML:
         list
             List of converted aspheric coefficients.
         """
-        converted_params_corrected = [0.0] * 8  # r^2, r^4, r^6, r^8, r^10, r^12, r^14, r^16
-        for key, value in surface.items():
-            if key.startswith("PARM"):
-                index = int(key[4:])  # PARM1 -> index 1, PARM2 -> index 2, etc.
-                if index > 8:
-                    break  # Stop after PARM8
-                exponent = np.log10(self.conv_coef) * (2 * index - 1)  # Compute the conversion exponent
-                converted_value = value * (10**exponent)  # Apply conversion
-                converted_params_corrected[index - 1] = float(converted_value)
+        converted_params_corrected = []
+        for index, value in surface.PARM:
+            if index == 0:
+                continue  # Skip PARM0
+            if index > 8:
+                break  # Stop after PARM8
+            exponent = np.log10(self.conv_coef) * (2 * index - 1)  # Compute the conversion exponent
+            converted_value = value * (10**exponent)  # Apply conversion
+            converted_params_corrected.append(
+                float(converted_value)
+            )  # r^2, r^4, r^6, r^8, r^10, r^12, r^14, r^16
         return converted_params_corrected
 
-    def extract_zernike_coefs(self, surface: SurfacePRD) -> list:
+    def extract_diffraction_coefs(self, surface: Surface) -> list:
+        """
+        Extract Binary 2 phase coefficients from a prescription surface and convert them.
+
+        Parameters
+        ----------
+        surface : Surface
+            Surface whose PARM 0 holds the diffraction order, XDAT 1 the number of terms,
+            XDAT 2 the normalization radius and XDAT 3... the phase coefficients.
+
+        Returns
+        -------
+        list
+            Coefficients multiplied by the diffraction order and divided by the normalization
+            radius (in meters) to the power 2i, for i = 1..n_terms.
+        """
+        parm = {int(row[0]): row[1] for row in _as_rows(getattr(surface, "PARM", None)) if len(row) > 1}
+        diff_order = int(parm.get(0, 1))
+        xdat = {int(row[0]): row[1] for row in _as_rows(getattr(surface, "XDAT", None)) if len(row) > 1}
+        n_terms = int(xdat.get(1, 1))
+        norm_rad = float(xdat.get(2, 1.0)) / self.conv_coef
+        diff_coefs = [0.0] * n_terms
+        for i in range(1, n_terms + 1):
+            value = float(xdat.get(i + 2, 0.0))  # XDAT 3 -> term 1, XDAT 4 -> term 2, ...
+            diff_coefs[i - 1] = value * diff_order / (norm_rad ** (2 * i))
+        return diff_coefs
+
+    def extract_zernike_coefs(self, surface: Surface) -> list:
         """
         Extract Zernike polynomial coefficients from a prescription surface.
 
@@ -143,12 +255,19 @@ class ZMX2YAML:
         list
             List of Zernike coefficients.
         """
-        n_zernike = int(getattr(surface, "XDAT1", 0))
-        znk = [0] * n_zernike
-        for key, value in surface.items():
-            if key.startswith("XDAT") and key not in ("XDAT1", "XDAT2"):
-                index = int(key[4:]) - 3  # XDAT3 -> index 0, XDAT4 -> index 1, etc.
-                znk[index] = value
+        indexes = [row[0] for row in surface.XDAT]  # Get the first column of XDAT for indexes
+        xdat = [row[1] for row in surface.XDAT]  # Get the second column of XDAT for values
+        n_zernike = int(xdat[0])  # Number of Zernike coefficients
+
+        znk = []
+        for index, value in zip(indexes, xdat):
+            if index < 3:
+                continue  # Skip XDAT1 and XDAT2
+            if index > n_zernike + 2:
+                break  # Stop after the last Zernike coefficient
+
+            znk.append(float(value))  # Adjust index to start from 0
+
         return znk
 
     @staticmethod
@@ -201,14 +320,14 @@ class ZMX2YAML:
                 new_b[key] = b[key]
         return new_b
 
-    def build_dict_surf(self, surf_name: int | str) -> dict:
+    def build_dict_surf(self, surf_idx: int | str) -> dict:
         """
         Build a surface dictionary for a specific optical surface.
 
         Parameters
         ----------
-        surf_name : int or str
-            Index or name of the surface.
+        surf_idx : int
+            Index of the surface.
 
         Returns
         -------
@@ -220,95 +339,156 @@ class ZMX2YAML:
         ValueError
             If the surface type is not handled.
         """
-        surf_name = str(surf_name) if isinstance(surf_name, int) else (surf_name)
-        surface = self.prd_file.surface(surf_name)
+        surf_idx = int(surf_idx)
+        surface = self.osys.get_surface(surf_idx)
         conv_coef = self.conv_coef
 
-        curv = surface.CURV
-        r = np.inf if not np.any(curv) else 1.0 / (curv * conv_coef)
+        curv = getattr(surface, "CURV", [0.0])[0]
+        r = np.inf if curv == 0.0 else 1.0 / (curv * conv_coef)
 
         # Plane case
-        if np.inf == r:
+        if (np.inf == r) and (surface.TYPE == "STANDARD"):
             return {"type": "Plane"}
 
         conic = getattr(surface, "CONI", 0.0)
 
         if surface.TYPE == "STANDARD":
-            shape_type = "Paraboloid" if conic == -1 else "Quadric"
-            return {"type": shape_type, "R": r, "conic": conic}
-        elif surface.TYPE == "EVENASPH":
+            shape_type = "Paraboloid" if conic == -1 else ("Sphere" if conic == 0 else "Quadric")
+            if shape_type == "Paraboloid" or shape_type == "Sphere":
+                return {"type": shape_type, "R": r}
+            else:
+                return {"type": shape_type, "R": r, "conic": conic}
+        elif surface.TYPE in ("EVENASPH", "BINARY_2"):
             coefs = self.extract_asphere_coefs(surface)
             return {"type": "Asphere", "imin": 1, "R": r, "conic": conic, "coefs": coefs}
         elif surface.TYPE == "BICONICX":
             conic_y = conic
-            conic_x = getattr(surface, "PARM2", 0.0)
-            rx = getattr(surface, "PARM1", 0.0) / conv_coef
+            conic_x = surface.PARM[2]
+            rx = surface.PARM[1] / conv_coef
             return {"type": "Biconic", "Ry": r, "Rx": rx, "ky": conic_y, "kx": conic_x}
         elif surface.TYPE == "SZERNSAG":
-            norm_rad = getattr(surface, "XDAT2", 0.0) / self.conv_coef
-            znk_coefs = self.extract_zernike_coefs(surface)
+            norm_rad = surface.XDAT[1][1] / self.conv_coef
+            znk_coefs = [c / self.conv_coef for c in self.extract_zernike_coefs(surface)]
+            znk_coefs.insert(0, 0.0)
             asph_coefs = self.extract_asphere_coefs(surface)
             surfaces = [
                 {"type": "Asphere", "imin": 1, "R": r, "conic": conic, "coefs": asph_coefs},
                 {"type": "Zernike", "coef": znk_coefs, "R_outer": norm_rad, "R_inner": 0.0},
             ]
             return {"type": "Sum", "items": surfaces}
+        elif surface.TYPE == "SZERNPHA":
+            norm_rad = surface.XDAT[1][1] / self.conv_coef
+            wavelength_m = self.wavelength * 1e-6  # micrometers -> meters
+            znk_coefs = [c * wavelength_m for c in self.extract_zernike_coefs(surface)]  # waves -> meters
+            znk_coefs.insert(0, 0.0)
 
-        raise ValueError(f"Surface type {surface.TYPE} not handled")
+            shape_type = (
+                "Plane"
+                if r == np.inf
+                else ("Paraboloid" if conic == -1 else ("Sphere" if conic == 0 else "Quadric"))
+            )
+            base_surface = {"type": shape_type, "R": r}
+            if shape_type == "Quadric":
+                base_surface["conic"] = conic
+            surfaces = [
+                base_surface,
+                {"type": "Zernike", "coef": znk_coefs, "R_outer": norm_rad, "R_inner": 0.0},
+            ]
+            return {"type": "Sum", "items": surfaces}
+        elif surface.TYPE == "XPOLYNOM":
+            norm_rad = surface.XDAT[1][1] / self.conv_coef
+            ply_coefs = [c / self.conv_coef for c in self.extract_zernike_coefs(surface)]
 
-    def build_dict_obsc(self, surf_name: int | str) -> dict:
+            shape_type = (
+                "Plane"
+                if r == np.inf
+                else ("Paraboloid" if conic == -1 else ("Sphere" if conic == 0 else "Quadric"))
+            )
+            base_surface = {"type": shape_type, "R": r}
+            if shape_type == "Quadric":
+                base_surface["conic"] = conic
+            surfaces = [
+                base_surface,
+                {"type": "XPolynom", "coef": ply_coefs, "R_norm": norm_rad},
+            ]
+            return {"type": "Sum", "items": surfaces}
+        else:
+            raise ValueError(f"Surface type {surface.TYPE} not handled")
+
+    def build_dict_obsc(self, surf_idx: int | str) -> dict:
         """
         Build an obscuration dictionary for a given surface.
 
         Parameters
         ----------
-        surf_name : int or str
-            Name or index of the obscured surface.
+        surf_idx : int or str
+            Index of the obscured surface.
 
         Returns
         -------
         dict
             Obscuration information dictionary.
         """
-        surf_name = str(surf_name) if isinstance(surf_name, int) else (surf_name)
+        surf_idx = int(surf_idx)
         conv_coef = self.conv_coef
-        surface = self.prd_file.surface(surf_name)
+        surface = self.osys.get_surface(surf_idx)
 
         obdc = getattr(surface, "OBDC", None)
-        decents = list(map(float, obdc / conv_coef)) if obdc is not None else [0.0, 0.0]
-        is_ap = getattr(surface, "ISAP", 1)
+        decents = [float(x) / conv_coef for x in obdc] if obdc is not None else [0.0, 0.0]
 
         shape_defs = {
-            "CLAP": ("Annulus", ["inner", "outer"]),
-            "ELAP": ("Ellipse", ["semi_major", "semi_minor"]),
-            "SQAP": ("Rectangle", ["width", "height"]),
+            "CLAP": ("ClearAnnulus", ["inner", "outer"]),
+            "OBSC": ("ClearAnnulus", ["inner", "outer"]),
+            "ELAP": ("ClearEllipse", ["semi_major", "semi_minor"]),
+            "ELOB": ("ObscEllipse", ["semi_major", "semi_minor"]),
+            "SQAP": ("ClearRectangle", ["width", "height"]),
+            "SQOB": ("ObscRectangle", ["width", "height"]),
+            "USAP": ("ClearPolygon", ["xs", "ys"]),
+            "USOB": ("ObscPolygon", ["xs", "ys"]),
         }
 
         for attr, (shape_type, keys) in shape_defs.items():
             data = getattr(surface, attr, None)
             if data is not None:
-                dims = list(map(float, data / conv_coef))
-                return {
-                    "type": "Clear" + shape_type if bool(is_ap) else ("Obsc" + shape_type),
-                    "x": decents[0],
-                    "y": decents[1],
-                    **dict(zip(keys, dims, strict=False)),
-                }
-
+                if attr in ["USAP", "USOB"]:
+                    xs = [float(row[1]) / conv_coef for row in surface.UDAD[1:-1]]
+                    ys = [float(row[2]) / conv_coef for row in surface.UDAD[1:-1]]
+                    # Save center point associated with surface name
+                    name = _surface_name(surface)
+                    ZMX2YAML._metadata_cache[name] = {
+                        "center_point": (surface.UDAD[-1][1] / conv_coef, surface.UDAD[-1][2] / conv_coef)
+                    }
+                    dims = [xs, ys]
+                    return {
+                        "type": shape_type,
+                        **dict(zip(keys, dims, strict=False)),
+                    }
+                else:
+                    dims = (
+                        [float(x) * 2 / conv_coef for x in data]
+                        if attr in ["SQAP", "SQOB"]
+                        else [float(x) / conv_coef for x in data]
+                    )
+                    return {
+                        "type": shape_type,
+                        "x": decents[0],
+                        "y": decents[1],
+                        **dict(zip(keys, dims, strict=False)),
+                    }
         return {
             "type": "ClearCircle",
             "x": decents[0],
             "y": decents[1],
-            "radius": surface.DIAM / 2 / conv_coef,
+            "radius": float(surface.DIAM[0]) / 2 / conv_coef,
         }
 
-    def build_dict_crds(self, surf_name: int | str) -> dict:
+    def build_dict_crds(self, surf_idx: int | str) -> dict:
         """
         Build a coordinate system dictionary for a given surface.
 
         Parameters
         ----------
-        surf_name : int or str
+        surf_idx : int or str
             Surface identifier to extract the coordinate break from.
 
         Returns
@@ -316,16 +496,15 @@ class ZMX2YAML:
         dict
             Dictionary with coordinate system changes.
         """
-        surf_name = str(surf_name) if isinstance(surf_name, int) else self.prd_file.get_surface_num(surf_name)
+        surf_idx = int(surf_idx)
         conv_coef = self.conv_coef
 
-        coords = self.prd_file.coordinates(surf_name)
-        if coords is not None:
-            rot_center = list(map(float, coords.offset / conv_coef))
-            angles = list(map(float, np.deg2rad(coords.tilt)))
-        else:
-            rot_center = [0.0, 0.0, 0.0]
-            angles = [0.0, 0.0, 0.0]
+        surf_global_coords = self.osys.get_surface(surf_idx).global_coords(ref_index=1)
+
+        rot_center = (surf_global_coords.translation / conv_coef).tolist()
+        angles = surf_global_coords.rotation.as_euler(
+            "XYZ", degrees=False
+        ).tolist()  # Uppercase for intrinsic Rx * Ry * Rz sequence
         return {
             "x": rot_center[0],
             "y": rot_center[1],
@@ -370,22 +549,21 @@ class ZMX2YAML:
         agf_file = None
         found_catalog = None
         for cat in glass_catalogs:
-            cat_upper = cat.upper()
+            root, file_extension = os.path.splitext(cat)
+            cat_upper = root.upper()
             catalog_dict = globals().get(cat_upper)
             if catalog_dict and glas in catalog_dict:
-                agf_file = os.path.join(
-                    os.path.dirname(__file__), "..", "..", "AGF_files", catalog_dict[glas]
-                )
+                agf_file = os.path.join(os.path.dirname(__file__), "AGF_files", catalog_dict[glas])
                 found_catalog = cat_upper
                 break
         if agf_file is None:
             raise ValueError(f"Glass {glas} not found in {' or '.join(glass_catalogs)}")
 
         # Delete unused catalog dicts from globals to free memory
-        for cat in glass_catalogs:
-            cat_upper = cat.upper()
-            if cat_upper != found_catalog and cat_upper in globals():
-                del globals()[cat_upper]
+        # for cat in glass_catalogs:
+        #     cat_upper = cat.upper()
+        #     if cat_upper != found_catalog and cat_upper in globals():
+        #         del globals()[cat_upper]
 
         # Parse the AGF file to find Sellmeier coefficients
         with open(agf_file, "r") as file:
@@ -406,47 +584,77 @@ class ZMX2YAML:
                     continue
         raise ValueError(f"Glass {glas} not found in {found_catalog or 'specified catalogs'}")
 
-    def build_dict_optc(self, surf_name: int | str) -> dict:
+    def build_dict_optc(self, surf_idx: int | str) -> Generator[dict, None, None]:
         """
         Build an optical surface dictionary for a lens or mirror.
 
         Parameters
         ----------
-        surf_name : int or str
+        surf_idx : int or str
             Index or name of the optical surface.
 
         Returns
         -------
-        dict
-            Dictionary representing a Batoid optical surface.
+        Generator[dict, None, None]
+            Yields dictionaries representing Batoid optical surfaces.
         """
-        surf_name = str(surf_name) if isinstance(surf_name, int) else (surf_name)
-        surface = self.prd_file.surface(surf_name)
+        surf_idx = int(surf_idx)
+        surface = self.osys.get_surface(surf_idx)
+
+        name = _surface_name(surface)
+
+        glass_catalogs = [c.lower() for c in self._fmiu("GLASSCA")]
 
         glas = getattr(surface, "GLAS", None)  # returns None if does not exist
-        is_mirror = isinstance(glas, str) and glas.startswith("MIRROR")
-        is_refact = isinstance(glas, str) and glas is not None and not glas.startswith("MIRROR")
+        is_mirror = glas is not None and glas[0] == "MIRROR"
+        is_refact = glas is None or glas[0] != "MIRROR" or glas[0] == "___BLANK"
 
         if is_refact and glas is not None:
-            glas_parts = glas.split()
-            sellmeier_coefs = self.find_sellmeier_coefs(glas_parts[0], self.prd_file.glass_catalogs)
-            logger.debug(f"Creating medium for glas={glas_parts[0]} with coefs={sellmeier_coefs}")
-            medium = AnchoredValue(self.medium(sellmeier_coefs), str(glas_parts[0]))
-            logger.debug(f"medium type={type(medium.value)} anchor={medium.anchor_name} value={medium.value}")
+            if glas[0] == "___BLANK":
+                logger.debug(f"Surface {surf_idx} has GLAS=___BLANK, using constant medium")
+                if _BATOID_AVAILABLE:
+                    import batoid
+
+                    medium = AnchoredValue(batoid.ConstMedium(float(glas[3])), str(glas[0]))
+                else:
+                    medium = AnchoredValue(ConstMedium(float(glas[3])), str(glas[0]))
+            else:
+                sellmeier_coefs = self.find_sellmeier_coefs(glas[0], glass_catalogs)
+                logger.debug(f"Creating medium for glas={glas[0]} with coefs={sellmeier_coefs}")
+                # Use a tuple for coefs to make it hashable
+                cache_key = (tuple(sellmeier_coefs), str(glas[0]))
+                if cache_key not in self._medium_cache:
+                    self._medium_cache[cache_key] = AnchoredValue(self.medium(sellmeier_coefs), str(glas[0]))
+                medium = self._medium_cache[cache_key]
+                logger.debug(
+                    f"medium type={type(medium.value)} anchor={medium.anchor_name} value={medium.value}"
+                )
         else:
             medium = AIR
             logger.debug(
                 f"Using AIR medium type={type(medium.value)} anchor={medium.anchor_name} value={medium.value}"
             )
 
-        return {
+        yield {
             "type": "Mirror" if is_mirror else ("RefractiveInterface"),
-            "name": getattr(surface, "COMM", surf_name),
+            "name": name,
             **({"inMedium": AIR, "outMedium": medium} if is_refact else {}),
-            "surface": self.build_dict_surf(surf_name),
-            "obscuration": self.build_dict_obsc(surf_name),
-            "coordSys": self.build_dict_crds(surf_name),
+            "surface": self.build_dict_surf(surf_idx),
+            "obscuration": self.build_dict_obsc(surf_idx),
+            "coordSys": self.build_dict_crds(surf_idx),
         }
+
+        if surface.TYPE == "BINARY_2":
+            bin_coefs = self.extract_diffraction_coefs(surface)
+            sag_screen = {"type": "Asphere", "imin": 1, "R": np.inf, "conic": 0, "coefs": bin_coefs}
+            yield {
+                "type": "OPDScreen",
+                "name": "diffraction_" + name,
+                "surface": self.build_dict_surf(surf_idx),
+                "screen": sag_screen,
+                "obscuration": self.build_dict_obsc(surf_idx),
+                "coordSys": self.build_dict_crds(surf_idx),
+            }
 
     def build_dict_stop(self) -> dict:
         """
@@ -457,12 +665,9 @@ class ZMX2YAML:
         dict
             Dictionary of STOP surface parameters.
         """
-        return {
-            "type": "Interface",
-            "name": "enpp",
-            "surface": {"type": "Plane"},
-            "coordSys": self.build_dict_crds(self.enpp[0]),
-        }
+        d = next(self.build_dict_optc(self.enpp))
+        d["name"] = "PENP"
+        return d
 
     def build_dict_dctr(self) -> dict:
         """
@@ -473,15 +678,17 @@ class ZMX2YAML:
         dict
             Dictionary with detector surface properties.
         """
-        last_key = next(reversed(self.prd_file.surfaces))
-        surf_name = self.prd_file.surfaces[last_key].name[0]
-        surface = self.prd_file.surface(surf_name)
+        surface = self.osys.surfaces[-1]
+        surf_idx = surface.index
+
+        name = _surface_name(surface)
+
         return {
             "type": "Detector",
-            "name": getattr(surface, "COMM", surf_name),
-            "surface": self.build_dict_surf(surf_name),
-            "obscuration": self.build_dict_obsc(surf_name),
-            "coordSys": self.build_dict_crds(surf_name),
+            "name": name,
+            "surface": self.build_dict_surf(surf_idx),
+            "obscuration": self.build_dict_obsc(surf_idx),
+            "coordSys": self.build_dict_crds(surf_idx),
         }
 
     def build_dict_meta(self) -> dict:
@@ -493,34 +700,48 @@ class ZMX2YAML:
         dict
             Dictionary containing system-level metadata (e.g., title, author).
         """
-        wavelengths = sorted(self.prd_file.waves or [])
+        # wavelengths = [float(row[1]) for row in self.osys.WAVM]  # Extract wavelengths from WAVM
+        # wavelengths_w = [float(row[-1]) for row in self.osys.WAVM]  # Extract wavelength weights from WAVM
+        # fields = [[float(x), float(y)] for x, y in zip(self.osys.XFLN, self.osys.YFLN)]  # Extract fields from XFLN and YFLN
+        # fields_w = [float(x) for x in self.osys.FWGN]  # Extract field weights from XFLN
+
+        wavelengths = [float(row[1]) for row in _as_rows(self.osys.WAVM)]  # Extract wavelengths from WAVM
+        wavelengths_w = [
+            float(row[-1]) for row in _as_rows(self.osys.WAVM)
+        ]  # Extract wavelength weights from WAVM
+        fields = [
+            [float(x), float(y)] for x, y in zip(_as_list(self.osys.XFLN), _as_list(self.osys.YFLN))
+        ]  # Extract fields from XFLN and YFLN
+        fields_w = [float(x) for x in _as_list(self.osys.FWGN)]  # Extract field weights from FWGN
 
         return {
             "metaData": {
-                "file": self.prd_file.filename,
-                **(
-                    {"glassCatalogs": self.prd_file.glass_catalogs}
-                    if getattr(self.prd_file, "glass_catalogs", None) is not None
-                    else {}
-                ),
-                **(
-                    {"margin": self.prd_file.clear_semi_diam_margin}
-                    if getattr(self.prd_file, "clear_semi_diam_margin", None) is not None
-                    else {}
-                ),
-                **(
-                    {"fieldBias": self.prd_file.surface(self.field_bias[0]).PARM3}
-                    if hasattr(self, "field_bias")
-                    else {}
-                ),
-                "exitPupilSize": self.prd_file.exit_pupil_diameter / self.conv_coef,
+                "file": next(iter(self._fmiu("PROJECT")), ""),
+                **({"glassCatalogs": [c.lower() for c in self._fmiu("GLASSCA")]}),
                 "wavelengths": wavelengths,
-                "fields": self.prd_file.fields,
+                "wavelengthWeights": wavelengths_w,
+                "referenceWavelength": self.wavelength,
                 **(
-                    {"Configurations": self.prd_file.configurations}
-                    if self.prd_file.configurations is not None
+                    {"referenceWavelengthNumber": self.wavelength_number}
+                    if self.wavelength_number is not None
                     else {}
                 ),
+                "fields": fields,
+                "fieldWeights": fields_w,
+                "isAfocal": bool(
+                    getattr(self.osys, "FTYP", [None, None, None, None, None, None, 0, None])[6]
+                ),
+                **(
+                    {
+                        "centerPoints": {
+                            name: list(meta["center_point"])
+                            for name, meta in ZMX2YAML._metadata_cache.items()
+                        }
+                    }
+                    if ZMX2YAML._metadata_cache
+                    else {}
+                ),
+                "stopSurface": next(self.build_dict_optc(self.osys.stop_surface.index)),
             }
         }
 
@@ -534,11 +755,18 @@ class ZMX2YAML:
             The full Batoid optical system dictionary with nested elements.
         """
         conv_coef = self.conv_coef
-        items = [self.build_dict_optc(surf) for surf in self.wanted_surf_list]
+        items = [d for surf in self.wanted_surf_list for d in self.build_dict_optc(surf)]
+
+        has_glas = lambda surface: getattr(surface, "GLAS", [])
+        is_refract = lambda glas: bool(glas) and isinstance(glas[0], str) and not glas[0].startswith("MIRROR")
+        surfaces = [self.osys.get_surface(int(surf)) for surf in self.wanted_surf_list]
+        are_refract = [is_refract(has_glas(surface)) for surface in surfaces]
+
         for i, (a, b) in enumerate(zip(items, items[1:], strict=False)):
             if a["type"] == "RefractiveInterface" and b["type"] == "RefractiveInterface":
-                b["obscuration"] = a["obscuration"]
-                items[i + 1] = self.insert_swapped_mediums(a, b)  # Reassign updated b
+                if are_refract[i] and not are_refract[i + 1]:
+                    b["obscuration"] = a["obscuration"]
+                    items[i + 1] = self.insert_swapped_mediums(a, b)  # Reassign updated b
         items.append(self.build_dict_dctr())
 
         return {
@@ -547,10 +775,8 @@ class ZMX2YAML:
                 "inMedium": AIR,
                 "outMedium": AIR,
                 "medium": AIR,
-                "backDist": self.prd_file.entrance_pupil_position / conv_coef,
-                "sphereRadius": self.prd_file.exit_pupil_position / conv_coef,
-                "pupilSize": self.prd_file.entrance_pupil_diameter / conv_coef,
-                # 'pupilObscuration': 0.0,
+                "backDist": -float(self.osys.get_surface(1).DISZ) / conv_coef,
+                "pupilSize": getattr(self.osys, "ENPD", 0.0) / conv_coef,
                 "stopSurface": self.build_dict_stop(),
                 "items": items,
             }
@@ -601,11 +827,13 @@ class ZMX2YAML:
         """
         id_to_name = {}
         for id_key, node in _ID_AND_NODE.items():
+            id_to_name[id_key] = []
             for name_key, name_node in _NAME_AND_NODE.items():
-                if node is name_node:
-                    id_to_name[id_key] = name_key
-                    break
+                if node == name_node:
+                    id_to_name[id_key].append(name_key)
         # Clear the global dictionaries
+        logger.debug(f"YAML anchor names: {list(_NAME_AND_NODE.keys())}")
+        logger.debug(f"YAML anchor ids: {list(_ID_AND_NODE.keys())}")
         _NAME_AND_NODE.clear()
         _ID_AND_NODE.clear()
         _MEDIA.clear()
@@ -613,9 +841,10 @@ class ZMX2YAML:
         # Post-process YAML file to replace &idNNN and *idNNN with anchor names
         f.seek(0)  # Back to the start of the file
         yaml_str = f.read()
-        for id_key, name_key in id_to_name.items():
-            yaml_str = yaml_str.replace(f"&{id_key}", f"&{name_key}")
-            yaml_str = yaml_str.replace(f"*{id_key}", f"*{name_key}")
+        for id_key, name_keys in id_to_name.items():
+            for name_key in name_keys:
+                yaml_str = yaml_str.replace(f"&{id_key}", f"&{name_key}")
+                yaml_str = yaml_str.replace(f"*{id_key}", f"*{name_key}")
         f.seek(0)  # Back to the start of the file
         f.write(yaml_str)
         f.truncate()  # End of file truncation to remove old content (not necessary)
@@ -633,6 +862,7 @@ class ZMX2YAML:
         -------
         None
         """
+
         with open(name, "w+", encoding="utf-8") as f:
             yaml.dump(
                 self.build_dict_file(),

@@ -1,4 +1,5 @@
 #!/usr/bin/env python
+"""Command-line wrapper that converts a Zemax .zmx lens file into a Batoid YAML description."""
 
 import argparse
 import logging
@@ -14,99 +15,58 @@ console_handler.setFormatter(formatter)
 logger.addHandler(console_handler)
 logger.setLevel("INFO")
 
+SUPPORTED_TYPES = ["zmx"]
 
-def main():
-    """
-    This script is used to create YAML file from Zemax prescription data.
 
-    From the command line run the following to see the description and parameter descriptions.
-
-    "python3 scripts/YAML_from_ZMX.py -h:
-    """
-
-    logger.debug("Starting ZMX2YAML script...")
-
+def build_parser() -> argparse.ArgumentParser:
+    """Return the argument parser for this script."""
     description = """
-    This script is used to create YAML file from Zemax prescription data.\n
-
-    It should be run from the version directory level, meaning the mapping
-    file will be at the same level.\n
+    Create a Batoid-compatible YAML file from a Zemax OpticStudio lens file (.zmx).
 
     Examples
     --------
-    >>> python3 scripts/YAML_from_ZMX.py tests/test_data/Ultramarine_Mark-11_DKim1_Release_HChoi02_prescriptiondata.txt 7 8 9 11 tests/test_data/UM.yaml --enpp 3 --field_bias 5
-    >>> python3 scripts/YAML_from_ZMX.py tests/test_data/Lazuli_Mark-14_release_17_config1.txt 7 8 15 17 26 27 tests/test_data/UM.yaml --enpp 3 --field_bias 5
-
-    Script that creates YAML file from Zemax prescription data TXT file.
+    python scripts/YAML_from_ZMX.py design.zmx 7 8 9 11 design.yaml --enpp 3
     """
     parser = argparse.ArgumentParser(
         description=description, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-
-    parser.add_argument(
-        "prd_file_name",
-        type=str,
-        help="Path of input file. Only .txt files are supported",
-    )
+    parser.add_argument("zmx_file_name", type=str, help="Path of the input .zmx file.")
     parser.add_argument(
         "wanted_surf_list",
-        nargs="+",  # One or more arguments (required)
-        help=(
-            "List of surface numbers to be modeled (w/o IMA surface). "
-            "Space-separated. Could be list of int or str."
-        ),
+        nargs="+",
+        help="Surface numbers to model (without the image surface), space-separated.",
     )
-    parser.add_argument(
-        "yaml_file_name",
-        type=str,
-        help="Name of output file.",
-    )
+    parser.add_argument("yaml_file_name", type=str, help="Path of the output YAML file.")
     parser.add_argument(
         "--enpp",
-        nargs="*",  # Zero or more arguments (optional)
-        default=[],
-        help="Optional list of entrance pupil surface numbers. Space-separated list of int or str.",
+        type=int,
+        required=True,
+        help="Surface number used as the paraxial entrance pupil.",
     )
-    parser.add_argument(
-        "--field_bias",
-        nargs="*",  # Zero or more arguments (optional)
-        default=[],
-        help="Optional list of field bias surface numbers. Space-separated list of int or str.",
-    )
+    return parser
 
-    args = parser.parse_args()
 
+def main(argv=None):
+    """Parse the command line and write the YAML file."""
+    args = build_parser().parse_args(argv)
     logger.info(f"{args = }")
 
-    supported_types = ["txt"]
-    file_ext = Path(args.prd_file_name).suffix.lower().lstrip(".")
-    if file_ext not in supported_types:
-        raise OSError(f"File type of {file_ext} is not supported. Must be one of: {supported_types}.")
-
-    if isinstance(args.yaml_file_name, str | Path):
-        yaml_file_name = str(args.yaml_file_name)
-    else:
-        raise OSError(f"File name {args.yaml_file_name} is not supported.")
+    file_ext = Path(args.zmx_file_name).suffix.lower().lstrip(".")
+    if file_ext not in SUPPORTED_TYPES:
+        raise OSError(f"File type of {file_ext} is not supported. Must be one of: {SUPPORTED_TYPES}.")
 
     wanted_surf_list = parse_intable_list(args.wanted_surf_list)
-    enpp = parse_intable_list(args.enpp)
-    field_bias = parse_intable_list(args.field_bias)
 
-    logger.debug(f"Processing file: {args.prd_file_name}")
+    ZMX2YAML(zmx_file_name=args.zmx_file_name, wanted_surf_list=wanted_surf_list, enpp=args.enpp).write_yaml(
+        args.yaml_file_name
+    )
 
-    ZMX2YAML(
-        prd_file_name=args.prd_file_name, wanted_surf_list=wanted_surf_list, enpp=enpp, field_bias=field_bias
-    ).write_yaml(yaml_file_name)
-
-    logger.info(f"File created: {yaml_file_name}")
+    logger.info(f"File created: {args.yaml_file_name}")
 
 
 def parse_intable_list(values):
     """
     Convert a list of values to a list of integers.
-
-    This function attempts to convert each element in the input list to an integer.
-    If any value cannot be converted, a ValueError is raised.
 
     Parameters
     ----------
