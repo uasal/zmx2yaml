@@ -5,7 +5,7 @@ import pytest
 import yaml
 
 from zmx2yaml import ZMX2YAML
-from zmx2yaml.local_types import ConstMedium, SellmeierMedium
+from zmx2yaml.local_types import _BATOID_AVAILABLE, ConstMedium, SellmeierMedium
 from zmx2yaml.zmx2yaml import _as_list, _as_rows, _surface_name
 
 # Schott N-BK7 Sellmeier coefficients, ordered B1, B2, B3, C1, C2, C3
@@ -55,8 +55,18 @@ def test_init(converter):
 
 
 def test_medium():
-    assert isinstance(ZMX2YAML.medium(1.5), ConstMedium)
-    assert isinstance(ZMX2YAML.medium(N_BK7), SellmeierMedium)
+    const = ZMX2YAML.medium(1.5)
+    sellmeier = ZMX2YAML.medium(N_BK7)
+    if _BATOID_AVAILABLE:
+        import batoid
+
+        assert isinstance(const, batoid.ConstMedium)
+        assert isinstance(sellmeier, batoid.SellmeierMedium)
+    else:
+        assert isinstance(const, ConstMedium)
+        assert isinstance(sellmeier, SellmeierMedium)
+    assert const.n == 1.5
+    assert sellmeier.coefs == pytest.approx(N_BK7)
     with pytest.raises(ValueError):
         SellmeierMedium([1, 2, 3])
 
