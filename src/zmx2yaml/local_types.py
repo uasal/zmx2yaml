@@ -28,6 +28,8 @@ class SellmeierMedium:
 
     def __new__(cls, coefs):
         """Create a new SellmeierMedium instance from a list or tuple of 6 coefficients."""
+        if len(coefs) != 6:
+            raise ValueError("SellmeierMedium requires 6 coefficients (B1, B2, B3, C1, C2, C3)")
         if _BATOID_AVAILABLE:
             import batoid
 
@@ -36,8 +38,6 @@ class SellmeierMedium:
 
     def __init__(self, coefs):
         """Initialize SellmeierMedium with Sellmeier coefficients as a tuple in coefs."""
-        if len(coefs) != 6:
-            raise ValueError("SellmeierMedium requires 6 coefficients (B1, B2, B3, C1, C2, C3)")
         self.coefs = tuple(coefs)
 
     def __repr__(self):

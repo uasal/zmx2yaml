@@ -1,6 +1,12 @@
+"""Regenerate src/zmx2yaml/glass_database.py from the AGF catalogs in src/zmx2yaml/AGF_files.
+
+Note: hand-added aliases in glass_database.py (e.g. BK7) and its header comment are not regenerated.
+"""
+
 from pathlib import Path
 
-agf_dir = Path("AGF_files")
+agf_dir = Path(__file__).resolve().parents[1] / "src" / "zmx2yaml" / "AGF_files"
+
 
 def read_glass_entries(file_path: Path) -> dict:
     for encoding in ("utf-8", "utf-16"):
@@ -16,16 +22,17 @@ def read_glass_entries(file_path: Path) -> dict:
     print(f"Failed to decode {file_path.name}")
     return {}
 
+
 all_glass_lines = []
 for agf_file in sorted(agf_dir.glob("*.agf")):
     glass_dict = read_glass_entries(agf_file)
-    var_name = f"GLASS_DATABASE_{agf_file.stem.upper()}"
+    var_name = f"{agf_file.stem.upper()}"
     all_glass_lines.append(f"{var_name} = {{")
     for glass, filename in glass_dict.items():
         all_glass_lines.append(f"    '{glass}': '{filename}',")
     all_glass_lines.append("}\n")
 
 
-output_path = agf_dir / "glass_database.py"
+output_path = agf_dir.parent / "glass_database.py"
 with output_path.open("w", encoding="utf-8") as f:
     f.write("\n".join(all_glass_lines))

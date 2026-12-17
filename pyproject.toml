@@ -1,5 +1,6 @@
 [project]
 name = "zmx2yaml"
+description = "Convert Zemax OpticStudio (.zmx) lens files into Batoid-compatible YAML optical descriptions."
 license = {file = "LICENSE"}
 readme = "README.md"
 authors = [
@@ -12,10 +13,19 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "Operating System :: OS Independent",
     "Programming Language :: Python",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Physics",
 ]
+keywords = ["zemax", "opticstudio", "zmx", "batoid", "optics", "yaml"]
 dynamic = ["version"]
 requires-python = ">=3.11"
-dependencies = ["numpy",
+dependencies = [
+    "numpy",
+    "pyyaml",
+    "scipy",
 ]
 
 [project.urls]
@@ -23,7 +33,12 @@ dependencies = ["numpy",
 
 # On a mac, install optional dependencies with `pip install '.[dev]'` (include the single quotes)
 [project.optional-dependencies]
+batoid = [
+    "batoid", # Optional: emit real batoid media instead of the lightweight local stand-ins
+]
 dev = [
+    "build", # Builds the sdist and wheel
+    "twine", # Checks distribution metadata before upload
     "jupyter", # Clears output from Jupyter notebooks
     "pre-commit", # Used to run checks before finalizing a git commit
     "pytest",
@@ -45,7 +60,6 @@ write_to = "src/zmx2yaml/_version.py"
 testpaths = [
     "tests",
     "src",
-    "docs",
 ]
 addopts = "--doctest-modules --doctest-glob=*.rst"
 
@@ -102,3 +116,6 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+zmx2yaml = ["AGF_files/*.agf", "AGF_files/NOTICE"]
